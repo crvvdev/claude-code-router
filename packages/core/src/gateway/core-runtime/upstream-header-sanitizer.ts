@@ -5,6 +5,8 @@ import { applyResponsesSessionAffinity, inboundMetadataUserId, resolveResponsesS
 import type { ResponsesSessionAffinityInput } from "@ccr/core/gateway/core-runtime/responses-session-affinity";
 import { applyResponsesToolStrictness } from "@ccr/core/gateway/core-runtime/responses-tool-strictness";
 import type { ResponsesToolStrictnessInput } from "@ccr/core/gateway/core-runtime/responses-tool-strictness";
+import { applyStopSequenceEmulation, applyUnsupportedStopRemoval } from "@ccr/core/gateway/core-runtime/unsupported-stop-sequences";
+import type { UnsupportedStopRequestInput, UnsupportedStopResponseInput } from "@ccr/core/gateway/core-runtime/unsupported-stop-sequences";
 import {
   normalizeDeepSeekCacheUsage,
   normalizeDeepSeekCacheUsageStream
@@ -373,6 +375,20 @@ export function createGatewayPlugin() {
         return {
           ok: true as const,
           value: applyResponsesToolStrictness(input)
+        };
+      }
+    }, {
+      key: "ccr-unsupported-stop-sequences",
+      transformRequest(input: UnsupportedStopRequestInput) {
+        return {
+          ok: true as const,
+          value: applyUnsupportedStopRemoval(input)
+        };
+      },
+      transformResponse(input: UnsupportedStopResponseInput) {
+        return {
+          ok: true as const,
+          value: applyStopSequenceEmulation(input)
         };
       }
     }],
