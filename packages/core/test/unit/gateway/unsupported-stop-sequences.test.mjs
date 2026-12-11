@@ -54,9 +54,39 @@ test("Chat Completions drops stop only for reasoning models", () => {
   }
 });
 
+test("Anthropic-protocol targets drop stop_sequences only for GPT-5 / o-series models", () => {
+  const gpt = applyUnsupportedStopRemoval(requestInput("anthropic_messages", { model: "gpt-5.6-luna", stop_sequences: ["</block>"] }));
+  assert.equal("stop_sequences" in gpt.body, false);
+
+  const claude = requestInput("anthropic_messages", { model: "claude-sonnet-4-5", stop_sequences: ["</block>"] });
+  assert.equal(applyUnsupportedStopRemoval(claude), claude.upstreamRequest);
+});
+
+test("non-streaming Anthropic output is cut at the stop sequence from the client body", () => {
+  const payload = {
+    type: "message",
+    role: "assistant",
+    content: [{ type: "text", text: "<block>no</block> more" }, { type: "tool_use", id: "t", name: "Bash", input: {} }],
+    stop_reason: "end_turn",
+    stop_sequence: null
+  };
+
+  const result = applyStopSequenceEmulation({
+    request: { body: { stop_sequences: ["</block>"] } },
+    streaming: false,
+    targetProviderConfig: { type: "anthropic_messages" },
+    upstreamPayload: payload,
+    upstreamRequest: requestInput("anthropic_messages", { model: "gpt-5.6-luna", messages: [] }).upstreamRequest
+  });
+
+  assert.deepEqual(result.content, [{ type: "text", text: "<block>no" }]);
+  assert.equal(result.stop_reason, "stop_sequence");
+  assert.equal(result.stop_sequence, "</block>");
+});
+
 test("other providers, missing stop and non-JSON bodies pass through", () => {
-  const anthropic = requestInput("anthropic_messages", { model: "gpt-5", stop_sequences: ["x"] });
-  assert.equal(applyUnsupportedStopRemoval(anthropic), anthropic.upstreamRequest);
+  const gemini = requestInput("gemini_generate_content", { model: "gpt-5", stop: ["x"] });
+  assert.equal(applyUnsupportedStopRemoval(gemini), gemini.upstreamRequest);
 
   const noStop = requestInput("openai_responses", { model: "gpt-5", input: [] });
   assert.equal(applyUnsupportedStopRemoval(noStop), noStop.upstreamRequest);

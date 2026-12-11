@@ -19,7 +19,16 @@ test("Anthropic stop_sequences are not sent to OpenAI targets that reject them a
     const body = JSON.parse(Buffer.concat(chunks).toString());
     captured.push({ path: request.url, body });
     response.setHeader("content-type", "application/json");
-    if (request.url.endsWith("/chat/completions")) {
+    if (request.url.endsWith("/messages")) {
+      if ("stop_sequences" in body && /^gpt-5/.test(body.model)) {
+        response.statusCode = 400;
+        response.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "stop: Responses does not support stop sequences" } }));
+        return;
+      }
+      response.end(JSON.stringify({ id: "msg-test", type: "message", role: "assistant", model: body.model, content: [
+        { type: "text", text: classifierText }
+      ], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 10, output_tokens: 12 } }));
+    } else if (request.url.endsWith("/chat/completions")) {
       if ("stop" in body && /^gpt-5/.test(body.model)) {
         response.statusCode = 400;
         response.end(JSON.stringify({ error: { type: "invalid_request_error", message: "Unsupported parameter: 'stop' is not supported with this model." } }));
@@ -60,7 +69,7 @@ test("Anthropic stop_sequences are not sent to OpenAI targets that reject them a
     }] });`);
     writeFileSync(configFile, JSON.stringify({
       host: "127.0.0.1", port, logging: { enabled: false },
-      providers: ["openai_chat_completions", "openai_responses"].map((type) => ({
+      providers: ["openai_chat_completions", "openai_responses", "anthropic_messages"].map((type) => ({
         name: type, type, baseurl: "https://provider.example/v1", apikey: "test-only", models: ["gpt-5.6-luna", "gpt-4.1"]
       })),
       plugins: [
@@ -96,20 +105,32 @@ test("Anthropic stop_sequences are not sent to OpenAI targets that reject them a
       })
     });
 
-    for (const [provider, model] of [["openai_responses", "gpt-5.6-luna"], ["openai_chat_completions", "gpt-5.6-luna"]]) {
+    for (const [provider, model] of [
+      ["openai_responses", "gpt-5.6-luna"],
+      ["openai_chat_completions", "gpt-5.6-luna"],
+      ["anthropic_messages", "gpt-5.6-luna"]
+    ]) {
       const response = await classify(provider, model);
       const text = await response.text();
       assert.equal(response.status, 200, `${provider}: ${text}`);
       assert.equal("stop" in captured.at(-1).body, false, provider);
+      assert.equal("stop_sequences" in captured.at(-1).body, false, provider);
       const message = JSON.parse(text);
       assert.equal(message.content.filter((part) => part.type === "text").map((part) => part.text).join(""), "<block>no", provider);
+      if (provider === "anthropic_messages") {
+        assert.equal(message.stop_reason, "stop_sequence");
+        assert.equal(message.stop_sequence, "</block>");
+      }
     }
 
     const supported = await classify("openai_chat_completions", "gpt-4.1");
     const supportedText = await supported.text();
     assert.equal(supported.status, 200, supportedText);
     assert.deepEqual(captured.at(-1).body.stop, ["</block>"]);
-    assert.equal(captured.length, 3);
+    const anthropicModel = await classify("anthropic_messages", "gpt-4.1");
+    assert.equal(anthropicModel.status, 200, await anthropicModel.text());
+    assert.deepEqual(captured.at(-1).body.stop_sequences, ["</block>"]);
+    assert.equal(captured.length, 5);
   } finally {
     if (child && child.exitCode === null) {
       child.kill("SIGTERM");

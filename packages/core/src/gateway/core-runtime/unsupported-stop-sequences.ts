@@ -16,6 +16,9 @@ export type UnsupportedStopRequestInput = {
 };
 
 export type UnsupportedStopResponseInput = {
+  request?: {
+    body?: unknown;
+  };
   standardRequest?: unknown;
   streaming?: boolean;
   targetProviderConfig?: {
@@ -25,13 +28,16 @@ export type UnsupportedStopResponseInput = {
   upstreamRequest?: UpstreamRequest;
 };
 
-type StopTarget = "chat" | "responses";
+type StopTarget = "anthropic" | "chat" | "responses";
 
 /**
  * Some OpenAI targets reject stop sequences outright:
  * - The Responses API has no `stop` parameter ("Responses does not support
  *   stop sequences").
  * - Chat Completions rejects `stop` for reasoning models (gpt-5*, o1/o3/o4*).
+ * - Anthropic-compatible endpoints that serve those models by translating to
+ *   Responses (e.g. OpenCode Go's /messages) reject `stop_sequences` the same
+ *   way, so they are dropped for gpt-5* / o-series models there too.
  *
  * Anthropic clients send `stop_sequences` anyway (Claude Code's auto-mode
  * classifier uses `["</block>"]`), and the gateway converts it to `stop`. The
@@ -82,9 +88,12 @@ export function applyStopSequenceEmulation(input: UnsupportedStopResponseInput):
     // Stop sequences went upstream, so the provider applied them itself.
     return payload;
   }
-  const stops = stopSequences(isRecord(input.standardRequest) ? input.standardRequest.stop : undefined);
+  const stops = requestedStops(input);
   if (stops.length === 0) {
     return payload;
+  }
+  if (target === "anthropic") {
+    return truncateAnthropicPayload(payload, stops);
   }
   return target === "responses"
     ? truncateResponsesPayload(payload, stops)
@@ -98,6 +107,9 @@ function stopUnsupportedTarget(providerType: string | undefined, model: unknown)
   }
   if (type === "openai_chat_completions" && isReasoningModel(model)) {
     return "chat";
+  }
+  if (type === "anthropic_messages" && isReasoningModel(model)) {
+    return "anthropic";
   }
   return undefined;
 }
@@ -113,6 +125,55 @@ function isReasoningModel(model: unknown): boolean {
 function stopSequences(value: unknown): string[] {
   const list = Array.isArray(value) ? value : [value];
   return list.filter((item): item is string => typeof item === "string" && item.length > 0);
+}
+
+function requestedStops(input: UnsupportedStopResponseInput): string[] {
+  const standard = isRecord(input.standardRequest) ? stopSequences(input.standardRequest.stop) : [];
+  if (standard.length > 0) {
+    return standard;
+  }
+  // Same-protocol passthrough has no standard request; read the client body.
+  const body = input.request?.body;
+  return isRecord(body) ? stopSequences(body.stop_sequences ?? body.stop) : [];
+}
+
+function findStopMatch(text: string, stops: string[]): { index: number; stop: string } | undefined {
+  let match: { index: number; stop: string } | undefined;
+  for (const stop of stops) {
+    const index = text.indexOf(stop);
+    if (index !== -1 && (!match || index < match.index)) {
+      match = { index, stop };
+    }
+  }
+  return match;
+}
+
+function truncateAnthropicPayload(payload: Record<string, unknown>, stops: string[]): unknown {
+  if (!Array.isArray(payload.content)) {
+    return payload;
+  }
+  const content: unknown[] = [];
+  let matched: string | undefined;
+  for (const block of payload.content) {
+    if (isRecord(block) && block.type === "text" && typeof block.text === "string") {
+      const match = findStopMatch(block.text, stops);
+      if (match) {
+        matched = match.stop;
+        content.push({ ...block, text: block.text.slice(0, match.index) });
+        break;
+      }
+    }
+    content.push(block);
+  }
+  if (matched === undefined) {
+    return payload;
+  }
+  return {
+    ...payload,
+    content,
+    stop_reason: "stop_sequence",
+    stop_sequence: matched
+  };
 }
 
 function findStop(text: string, stops: string[]): number {
