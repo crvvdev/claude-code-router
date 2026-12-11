@@ -34,7 +34,7 @@ type StopTarget = "anthropic" | "chat" | "gemini" | "responses";
  * Some OpenAI targets reject stop sequences outright:
  * - The Responses API has no `stop` parameter ("Responses does not support
  *   stop sequences").
- * - Chat Completions rejects `stop` for reasoning models (gpt-5*, o1/o3/o4*).
+ * - Chat Completions rejects `stop` for reasoning models (gpt-5 and later, o-series).
  * - Any other provider serving those models (e.g. OpenCode Go's Anthropic
  *   /messages endpoint, which translates to Responses) rejects them the same
  *   way, so they are dropped for gpt-5* / o-series models whatever the
@@ -146,12 +146,13 @@ function hasStopFields(body: Record<string, unknown>): boolean {
     (isRecord(body.generationConfig) && "stopSequences" in body.generationConfig);
 }
 
-function isReasoningModel(model: unknown): boolean {
+/** OpenAI reasoning models: gpt-5 and later (gpt-6.2-…, gpt-10…) and the o-series. */
+export function isReasoningModel(model: unknown): boolean {
   if (typeof model !== "string") {
     return false;
   }
   const name = model.trim().toLowerCase().split("/").pop() ?? "";
-  return /^(?:gpt-5|o[134])(?:[-._]|$)/.test(name);
+  return /^(?:gpt-(?:[5-9]|[1-9]\d+)|o[1-9])(?:[-._]|$)/.test(name);
 }
 
 function stopSequences(value: unknown): string[] {

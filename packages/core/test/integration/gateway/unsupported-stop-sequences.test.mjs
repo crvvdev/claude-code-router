@@ -34,6 +34,11 @@ test("Anthropic stop_sequences are not sent to OpenAI targets that reject them a
         response.end(JSON.stringify({ error: { type: "invalid_request_error", message: "Unsupported parameter: 'stop' is not supported with this model." } }));
         return;
       }
+      if ("max_tokens" in body && /^gpt-5/.test(body.model)) {
+        response.statusCode = 400;
+        response.end(JSON.stringify({ error: { type: "invalid_request_error", param: "max_tokens", message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead." } }));
+        return;
+      }
       response.end(JSON.stringify({ id: "chat-test", object: "chat.completion", model: body.model, choices: [
         { index: 0, message: { role: "assistant", content: classifierText }, finish_reason: "stop" }
       ], usage: { prompt_tokens: 10, completion_tokens: 12, total_tokens: 22 } }));
@@ -115,6 +120,10 @@ test("Anthropic stop_sequences are not sent to OpenAI targets that reject them a
       assert.equal(response.status, 200, `${provider}: ${text}`);
       assert.equal("stop" in captured.at(-1).body, false, provider);
       assert.equal("stop_sequences" in captured.at(-1).body, false, provider);
+      if (provider === "openai_chat_completions") {
+        assert.equal("max_tokens" in captured.at(-1).body, false);
+        assert.equal(captured.at(-1).body.max_completion_tokens, 2112);
+      }
       const message = JSON.parse(text);
       assert.equal(message.content.filter((part) => part.type === "text").map((part) => part.text).join(""), "<block>no", provider);
       if (provider === "anthropic_messages") {
@@ -127,6 +136,7 @@ test("Anthropic stop_sequences are not sent to OpenAI targets that reject them a
     const supportedText = await supported.text();
     assert.equal(supported.status, 200, supportedText);
     assert.deepEqual(captured.at(-1).body.stop, ["</block>"]);
+    assert.equal(captured.at(-1).body.max_tokens, 2112);
     const anthropicModel = await classify("anthropic_messages", "gpt-4.1");
     assert.equal(anthropicModel.status, 200, await anthropicModel.text());
     assert.deepEqual(captured.at(-1).body.stop_sequences, ["</block>"]);

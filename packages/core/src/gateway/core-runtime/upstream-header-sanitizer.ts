@@ -5,6 +5,8 @@ import { applyResponsesSessionAffinity, inboundMetadataUserId, resolveResponsesS
 import type { ResponsesSessionAffinityInput } from "@ccr/core/gateway/core-runtime/responses-session-affinity";
 import { applyResponsesToolStrictness } from "@ccr/core/gateway/core-runtime/responses-tool-strictness";
 import type { ResponsesToolStrictnessInput } from "@ccr/core/gateway/core-runtime/responses-tool-strictness";
+import { applyReasoningTokenLimit } from "@ccr/core/gateway/core-runtime/reasoning-token-limit";
+import type { ReasoningTokenLimitInput } from "@ccr/core/gateway/core-runtime/reasoning-token-limit";
 import { applyStopSequenceEmulation, applyUnsupportedStopRemoval } from "@ccr/core/gateway/core-runtime/unsupported-stop-sequences";
 import type { UnsupportedStopRequestInput, UnsupportedStopResponseInput } from "@ccr/core/gateway/core-runtime/unsupported-stop-sequences";
 import {
@@ -389,6 +391,14 @@ export function createGatewayPlugin() {
         return {
           ok: true as const,
           value: applyStopSequenceEmulation(input)
+        };
+      }
+    }, {
+      key: "ccr-reasoning-token-limit",
+      transformRequest(input: ReasoningTokenLimitInput) {
+        return {
+          ok: true as const,
+          value: applyReasoningTokenLimit(input)
         };
       }
     }],
