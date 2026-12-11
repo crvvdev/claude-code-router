@@ -1,3 +1,4 @@
+import { isOpenAiReasoningModel as isReasoningModel } from "@ccr/core/providers/openai-reasoning-models";
 import { isRecord } from "@ccr/core/gateway/internal/value";
 
 type UpstreamRequest = {
@@ -146,14 +147,7 @@ function hasStopFields(body: Record<string, unknown>): boolean {
     (isRecord(body.generationConfig) && "stopSequences" in body.generationConfig);
 }
 
-/** OpenAI reasoning models: gpt-5 and later (gpt-6.2-…, gpt-10…) and the o-series. */
-export function isReasoningModel(model: unknown): boolean {
-  if (typeof model !== "string") {
-    return false;
-  }
-  const name = model.trim().toLowerCase().split("/").pop() ?? "";
-  return /^(?:gpt-(?:[5-9]|[1-9]\d+)|o[1-9])(?:[-._]|$)/.test(name);
-}
+export { isOpenAiReasoningModel as isReasoningModel } from "@ccr/core/providers/openai-reasoning-models";
 
 function stopSequences(value: unknown): string[] {
   const list = Array.isArray(value) ? value : [value];
