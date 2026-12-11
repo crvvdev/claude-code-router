@@ -1154,7 +1154,7 @@ function resolveCcrGatewayRoute(
   }
 
   const parsedSelector = parseProviderModelSelector(publicModel);
-  const targetProtocol = coreGatewayProviderProtocol(resolved.provider, protocol);
+  const targetProtocol = coreGatewayProviderProtocol(resolved.provider, protocol, resolved.model);
   const targetProviderName = coreGatewayProviderSelectorName(
     resolved.provider,
     protocol,
@@ -1246,13 +1246,14 @@ function requestBodyWithModel(body: Record<string, unknown>, model: string): Rec
 
 function coreGatewayProviderProtocol(
   provider: GatewayProviderConfig,
-  clientProtocol: GatewayProviderProtocol
+  clientProtocol: GatewayProviderProtocol,
+  model?: string
 ): GatewayProviderProtocol | undefined {
-  const capability = providerCapabilityForClientProtocol(provider, clientProtocol);
+  const capability = providerCapabilityForClientProtocol(provider, clientProtocol, model);
   const explicitCapabilities = normalizedProviderCapabilities(provider);
   return capability?.type ?? (
     explicitCapabilities.length === 0
-      ? providerProtocolForClientProtocol(provider, clientProtocol)
+      ? providerProtocolForClientProtocol(provider, clientProtocol, model)
       : undefined
   );
 }
@@ -1278,7 +1279,8 @@ function coreGatewayProviderSelectorName(
     return providerCredentialInternalName(provider, protocol, credentials[0]);
   }
 
-  return capability ? providerCapabilityInternalName(provider, capability.type) : providerRuntimeId(provider);
+  // `protocol` may differ from `capability.type` when the model prefers another capability.
+  return capability ? providerCapabilityInternalName(provider, protocol) : providerRuntimeId(provider);
 }
 
 function isCoreGatewayRuntimeProviderName(
