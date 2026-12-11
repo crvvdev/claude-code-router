@@ -28,16 +28,17 @@ export type UnsupportedStopResponseInput = {
   upstreamRequest?: UpstreamRequest;
 };
 
-type StopTarget = "anthropic" | "chat" | "responses";
+type StopTarget = "anthropic" | "chat" | "gemini" | "responses";
 
 /**
  * Some OpenAI targets reject stop sequences outright:
  * - The Responses API has no `stop` parameter ("Responses does not support
  *   stop sequences").
  * - Chat Completions rejects `stop` for reasoning models (gpt-5*, o1/o3/o4*).
- * - Anthropic-compatible endpoints that serve those models by translating to
- *   Responses (e.g. OpenCode Go's /messages) reject `stop_sequences` the same
- *   way, so they are dropped for gpt-5* / o-series models there too.
+ * - Any other provider serving those models (e.g. OpenCode Go's Anthropic
+ *   /messages endpoint, which translates to Responses) rejects them the same
+ *   way, so they are dropped for gpt-5* / o-series models whatever the
+ *   provider type.
  *
  * Anthropic clients send `stop_sequences` anyway (Claude Code's auto-mode
  * classifier uses `["</block>"]`), and the gateway converts it to `stop`. The
@@ -49,15 +50,17 @@ export function applyUnsupportedStopRemoval(input: UnsupportedStopRequestInput):
   if ((upstreamRequest.bodyEncoding ?? "json") !== "json" || !isRecord(body)) {
     return upstreamRequest;
   }
-  if (!stopUnsupportedTarget(input.targetProviderConfig?.type, body.model)) {
+  const model = requestModel(upstreamRequest);
+  if (!stopUnsupported(input.targetProviderConfig?.type, model) || !hasStopFields(body)) {
     return upstreamRequest;
   }
-  if (!("stop" in body) && !("stop_sequences" in body)) {
-    return upstreamRequest;
+  const { stop: _stop, stop_sequences: _stopSequences, stopSequences: _camel, ...rest } = body;
+  if (isRecord(rest.generationConfig) && "stopSequences" in rest.generationConfig) {
+    const { stopSequences: _gemini, ...generationConfig } = rest.generationConfig;
+    rest.generationConfig = generationConfig;
   }
-  const { stop: _stop, stop_sequences: _stopSequences, ...rest } = body;
   console.debug(
-    `[gateway] dropped unsupported stop sequences for ${input.targetProviderConfig?.type} model ${String(body.model)}`
+    `[gateway] dropped unsupported stop sequences for ${input.targetProviderConfig?.type ?? "unknown"} model ${String(model)}`
   );
   return {
     ...upstreamRequest,
@@ -77,14 +80,11 @@ export function applyStopSequenceEmulation(input: UnsupportedStopResponseInput):
     return payload;
   }
   const requestBody = input.upstreamRequest?.body;
-  const target = stopUnsupportedTarget(
-    input.targetProviderConfig?.type,
-    isRecord(requestBody) ? requestBody.model : undefined
-  );
-  if (!target) {
+  const target = payloadFormat(input.targetProviderConfig?.type);
+  if (!target || !input.upstreamRequest || !stopUnsupported(input.targetProviderConfig?.type, requestModel(input.upstreamRequest))) {
     return payload;
   }
-  if (isRecord(requestBody) && ("stop" in requestBody || "stop_sequences" in requestBody)) {
+  if (isRecord(requestBody) && hasStopFields(requestBody)) {
     // Stop sequences went upstream, so the provider applied them itself.
     return payload;
   }
@@ -95,23 +95,55 @@ export function applyStopSequenceEmulation(input: UnsupportedStopResponseInput):
   if (target === "anthropic") {
     return truncateAnthropicPayload(payload, stops);
   }
+  if (target === "gemini") {
+    return truncateGeminiPayload(payload, stops);
+  }
   return target === "responses"
     ? truncateResponsesPayload(payload, stops)
     : truncateChatPayload(payload, stops);
 }
 
-function stopUnsupportedTarget(providerType: string | undefined, model: unknown): StopTarget | undefined {
-  const type = providerType?.trim().toLowerCase();
+/**
+ * The Responses API never takes stop sequences. Every other protocol is
+ * judged by the model: OpenAI reasoning models reject them on Chat
+ * Completions, and Anthropic- or Gemini-compatible gateways that serve those
+ * models by translating to Responses reject them too.
+ */
+function stopUnsupported(providerType: string | undefined, model: unknown): boolean {
+  return providerType?.trim().toLowerCase() === "openai_responses" || isReasoningModel(model);
+}
+
+function payloadFormat(providerType: string | undefined): StopTarget | undefined {
+  const type = providerType?.trim().toLowerCase() ?? "";
   if (type === "openai_responses") {
     return "responses";
   }
-  if (type === "openai_chat_completions" && isReasoningModel(model)) {
+  if (type === "openai_chat_completions") {
     return "chat";
   }
-  if (type === "anthropic_messages" && isReasoningModel(model)) {
+  if (type === "anthropic_messages") {
     return "anthropic";
   }
+  if (type.startsWith("gemini")) {
+    return "gemini";
+  }
   return undefined;
+}
+
+function requestModel(request: UpstreamRequest): unknown {
+  if (isRecord(request.body) && typeof request.body.model === "string") {
+    return request.body.model;
+  }
+  // Gemini carries the model in the URL: .../models/<model>:generateContent
+  const match = /\/models\/([^/:?]+)/.exec(request.url);
+  return match ? decodeURIComponent(match[1]) : undefined;
+}
+
+function hasStopFields(body: Record<string, unknown>): boolean {
+  return "stop" in body ||
+    "stop_sequences" in body ||
+    "stopSequences" in body ||
+    (isRecord(body.generationConfig) && "stopSequences" in body.generationConfig);
 }
 
 function isReasoningModel(model: unknown): boolean {
@@ -174,6 +206,37 @@ function truncateAnthropicPayload(payload: Record<string, unknown>, stops: strin
     stop_reason: "stop_sequence",
     stop_sequence: matched
   };
+}
+
+function truncateGeminiPayload(payload: Record<string, unknown>, stops: string[]): unknown {
+  if (!Array.isArray(payload.candidates)) {
+    return payload;
+  }
+  let changed = false;
+  const candidates = payload.candidates.map((candidate) => {
+    if (!isRecord(candidate) || !isRecord(candidate.content) || !Array.isArray(candidate.content.parts)) {
+      return candidate;
+    }
+    const parts: unknown[] = [];
+    let stopped = false;
+    for (const part of candidate.content.parts) {
+      if (isRecord(part) && typeof part.text === "string" && part.thought !== true) {
+        const index = findStop(part.text, stops);
+        if (index !== -1) {
+          stopped = true;
+          parts.push({ ...part, text: part.text.slice(0, index) });
+          break;
+        }
+      }
+      parts.push(part);
+    }
+    if (!stopped) {
+      return candidate;
+    }
+    changed = true;
+    return { ...candidate, finishReason: "STOP", content: { ...candidate.content, parts } };
+  });
+  return changed ? { ...payload, candidates } : payload;
 }
 
 function findStop(text: string, stops: string[]): number {
