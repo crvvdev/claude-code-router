@@ -978,6 +978,76 @@ test("OpenCode Go model discovery keeps live models when the local catalog has n
   assert.equal(probe.protocolModels, undefined);
 });
 
+test("OpenCode Go model discovery keeps live models a stale local OpenCode cache does not know", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-probe-opencode-stale-"));
+  const previousHome = process.env.CCR_INTERNAL_HOME_DIR;
+  const previousFetch = globalThis.fetch;
+  process.env.CCR_INTERNAL_HOME_DIR = home;
+  fs.mkdirSync(path.join(home, ".cache", "opencode"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".cache", "opencode", "models.json"), JSON.stringify({
+    "opencode-go": {
+      api: "https://opencode.ai/zen/go/v1",
+      models: {
+        "glm-5.3": { name: "GLM-5.3", provider: { npm: "@ai-sdk/openai-compatible" } },
+        "minimax-m3": { name: "MiniMax-M3", provider: { npm: "@ai-sdk/anthropic" } }
+      },
+      name: "OpenCode Go",
+      npm: "@ai-sdk/openai-compatible"
+    }
+  }));
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    data: [
+      { id: "glm-5.3", name: "GLM-5.3", type: "chat" },
+      { id: "minimax-m3", name: "MiniMax-M3", type: "chat" },
+      {
+        api: { "chat-completions": { base_url: "https://opencode.ai/inference/go/openai/v1" } },
+        id: "deepseek-v4.1-flash",
+        name: "DeepSeek V4.1 Flash 1214",
+        type: "chat"
+      },
+      {
+        api: { responses: { base_url: "https://opencode.ai/inference/go/openai/v1" } },
+        id: "subq-savant-1.5",
+        name: "SubQ Savant 1.5",
+        type: "chat"
+      },
+      { id: "muse-ember-1.1", name: "Muse Ember 1.1", type: "chat" },
+      {
+        api: { embeddings: { base_url: "https://opencode.ai/inference/go/openai/v1" } },
+        id: "qwen3-embedding-8b",
+        type: "embedding"
+      },
+      {
+        api: { systemone: { base_url: "https://opencode.ai/inference/go/systemone/v1" } },
+        id: "jev-1.16",
+        type: "decision"
+      }
+    ]
+  }), { headers: { "content-type": "application/json" }, status: 200 });
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+    if (previousHome === undefined) {
+      delete process.env.CCR_INTERNAL_HOME_DIR;
+    } else {
+      process.env.CCR_INTERNAL_HOME_DIR = previousHome;
+    }
+    fs.rmSync(home, { force: true, recursive: true });
+  });
+
+  const probe = await probeGatewayProvider({
+    baseUrl: "https://opencode.ai/zen/go/v1",
+    forceRefresh: true,
+    mode: "models",
+    protocols: ["openai_responses", "anthropic_messages", "openai_chat_completions"]
+  });
+  assert.deepEqual(probe.models, ["glm-5.3", "minimax-m3", "deepseek-v4.1-flash", "subq-savant-1.5", "muse-ember-1.1"]);
+  assert.deepEqual(probe.protocolModels, {
+    anthropic_messages: ["minimax-m3", "muse-ember-1.1"],
+    openai_chat_completions: ["glm-5.3", "deepseek-v4.1-flash", "muse-ember-1.1"],
+    openai_responses: ["subq-savant-1.5", "muse-ember-1.1"]
+  });
+});
+
 test("OpenCode Zen model discovery keeps paid models when the probe supplies an API key", async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccr-probe-opencode-paid-"));
   const previousHome = process.env.CCR_INTERNAL_HOME_DIR;
