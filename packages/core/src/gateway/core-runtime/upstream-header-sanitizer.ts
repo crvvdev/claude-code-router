@@ -5,6 +5,10 @@ import { applyResponsesSessionAffinity, inboundMetadataUserId, resolveResponsesS
 import type { ResponsesSessionAffinityInput } from "@ccr/core/gateway/core-runtime/responses-session-affinity";
 import { applyResponsesToolStrictness } from "@ccr/core/gateway/core-runtime/responses-tool-strictness";
 import type { ResponsesToolStrictnessInput } from "@ccr/core/gateway/core-runtime/responses-tool-strictness";
+import { applyReasoningTokenLimit } from "@ccr/core/gateway/core-runtime/reasoning-token-limit";
+import type { ReasoningTokenLimitInput } from "@ccr/core/gateway/core-runtime/reasoning-token-limit";
+import { applyToolOverflowRequest, applyToolOverflowResponse, applyToolOverflowStream } from "@ccr/core/gateway/core-runtime/tool-overflow-dispatcher";
+import type { ToolOverflowRequestInput, ToolOverflowResponseInput, ToolOverflowStreamInput } from "@ccr/core/gateway/core-runtime/tool-overflow-dispatcher";
 import { applyStopSequenceEmulation, applyUnsupportedStopRemoval } from "@ccr/core/gateway/core-runtime/unsupported-stop-sequences";
 import type { UnsupportedStopRequestInput, UnsupportedStopResponseInput } from "@ccr/core/gateway/core-runtime/unsupported-stop-sequences";
 import {
@@ -391,8 +395,35 @@ export function createGatewayPlugin() {
           value: applyStopSequenceEmulation(input)
         };
       }
+    }, {
+      key: "ccr-reasoning-token-limit",
+      transformRequest(input: ReasoningTokenLimitInput) {
+        return {
+          ok: true as const,
+          value: applyReasoningTokenLimit(input)
+        };
+      }
+    }, {
+      key: "ccr-tool-overflow-dispatcher",
+      transformRequest(input: ToolOverflowRequestInput) {
+        return {
+          ok: true as const,
+          value: applyToolOverflowRequest(input)
+        };
+      },
+      transformResponse(input: ToolOverflowResponseInput) {
+        return {
+          ok: true as const,
+          value: applyToolOverflowResponse(input)
+        };
+      }
     }],
     streamHooks: [{
+      key: "ccr-tool-overflow-dispatcher-stream",
+      transformResponse(input: ToolOverflowStreamInput) {
+        return applyToolOverflowStream(input);
+      }
+    }, {
       key: "ccr-opencode-go-cache-usage-stream",
       transformResponse(input: GatewayPluginStreamInput) {
         if (!isOfficialOpenCodeGoChatRequest(

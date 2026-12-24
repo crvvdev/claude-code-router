@@ -3,14 +3,22 @@
  */
 import { isGatewayProviderEnabled } from "@ccr/core/contracts/app";
 import type { AppConfig, GatewayProviderCapability, GatewayProviderCapabilityProtocol, GatewayProviderConfig, GatewayProviderProtocol, ProviderCredentialConfig } from "@ccr/core/contracts/app";
+import { isOpenAiReasoningModel } from "@ccr/core/providers/openai-reasoning-models";
 import { findProviderPresetByBaseUrl, providerApiKeySafetyIssue } from "@ccr/core/providers/presets/index";
 import { normalizeProviderBaseUrl as normalizeProviderBaseUrlInput } from "@ccr/core/providers/url";
 import { modelRegistryForConfig, parseProviderModelSelector, providerRuntimeId } from "@ccr/core/routing/model-registry";
 import { gatewayProviderProtocolFallbackOrder, type CoreGatewayProvider } from "@ccr/core/gateway/internal/shared";
 
+/**
+ * `model` is optional: when it names an OpenAI reasoning model (gpt-5+,
+ * o-series), a provider's Responses capability is preferred over its Chat
+ * Completions one, since those models refuse function tools with reasoning on
+ * /v1/chat/completions.
+ */
 export function providerCapabilityForClientProtocol(
   provider: GatewayProviderConfig,
-  clientProtocol: GatewayProviderProtocol
+  clientProtocol: GatewayProviderProtocol,
+  model?: string
 ): (GatewayProviderCapability & { type: GatewayProviderProtocol }) | undefined {
   const capabilities = normalizedProviderCapabilities(provider);
   if (clientProtocol === "anthropic_messages") {
@@ -20,7 +28,7 @@ export function providerCapabilityForClientProtocol(
       return { ...openRouterChat, type: "openai_chat_completions" };
     }
   }
-  for (const protocol of providerProtocolPreferenceForClient(clientProtocol)) {
+  for (const protocol of providerProtocolPreferenceForClient(clientProtocol, model)) {
     const capability = capabilities.find(
       (item): item is GatewayProviderCapability & { type: GatewayProviderProtocol } => item.type === protocol
     );
@@ -33,9 +41,10 @@ export function providerCapabilityForClientProtocol(
 
 export function providerProtocolForClientProtocol(
   provider: GatewayProviderConfig,
-  clientProtocol: GatewayProviderProtocol
+  clientProtocol: GatewayProviderProtocol,
+  model?: string
 ): GatewayProviderProtocol | undefined {
-  const capability = providerCapabilityForClientProtocol(provider, clientProtocol);
+  const capability = providerCapabilityForClientProtocol(provider, clientProtocol, model);
   if (capability) {
     return capability.type;
   }
@@ -43,12 +52,27 @@ export function providerProtocolForClientProtocol(
     normalizeProviderProtocol(provider.type) ??
     normalizeProviderProtocol(provider.provider) ??
     inferProtocol(provider);
-  return providerProtocolPreferenceForClient(clientProtocol).includes(directProtocol)
+  return providerProtocolPreferenceForClient(clientProtocol, model).includes(directProtocol)
     ? directProtocol
     : undefined;
 }
 
-function providerProtocolPreferenceForClient(clientProtocol: GatewayProviderProtocol): GatewayProviderProtocol[] {
+function providerProtocolPreferenceForClient(clientProtocol: GatewayProviderProtocol, model?: string): GatewayProviderProtocol[] {
+  const order = baseProviderProtocolPreferenceForClient(clientProtocol);
+  if (!isOpenAiReasoningModel(model)) {
+    return order;
+  }
+  const chat = order.indexOf("openai_chat_completions");
+  const responses = order.indexOf("openai_responses");
+  if (chat === -1 || responses === -1 || responses < chat) {
+    return order;
+  }
+  const next: GatewayProviderProtocol[] = order.filter((protocol) => protocol !== "openai_responses");
+  next.splice(chat, 0, "openai_responses");
+  return next;
+}
+
+function baseProviderProtocolPreferenceForClient(clientProtocol: GatewayProviderProtocol): GatewayProviderProtocol[] {
   if (clientProtocol === "openai_responses") {
     return ["openai_responses", "openai_chat_completions", "anthropic_messages", "gemini_interactions"];
   }
@@ -116,8 +140,21 @@ export function toCoreGatewayProviders(provider: GatewayProviderConfig): CoreGat
     return toCoreGatewayProvidersForCapability(provider);
   }
 
+  const hasResponses = capabilities.some((capability) => capability.type === "openai_responses");
   return capabilities
-    .flatMap((capability) => toCoreGatewayProvidersForCapability(provider, capability))
+    .flatMap((capability) => {
+      // OpenAI reasoning models refuse function tools with reasoning on /v1/chat/completions.
+      // When the provider also offers Responses, serve them only there, so neither CCR's
+      // routing nor the gateway's own provider selection can send them to Chat Completions.
+      if (hasResponses && capability.type === "openai_chat_completions") {
+        const models = provider.models.filter((model) => !isOpenAiReasoningModel(model));
+        if (models.length === 0) return [];
+        if (models.length !== provider.models.length) {
+          return toCoreGatewayProvidersForCapability({ ...provider, models }, capability);
+        }
+      }
+      return toCoreGatewayProvidersForCapability(provider, capability);
+    })
     .filter((item): item is CoreGatewayProvider => Boolean(item));
 }
 
