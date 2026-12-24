@@ -14,7 +14,7 @@ import type {
   GatewayProviderProtocol
 } from "@ccr/core/contracts/app";
 import { codexDefaultBaseUrl, readCodexAuth } from "@ccr/core/agents/local-providers/codex";
-import { opencodeCatalogProtocolModelMap } from "@ccr/core/agents/local-providers/opencode";
+import { opencodeCatalogProtocolModelMap, opencodeCatalogProtocolModels } from "@ccr/core/agents/local-providers/opencode";
 import { localAgentProviderApiKey } from "@ccr/core/agents/local-providers/shared";
 import { readClaudeCodeOauth } from "@ccr/core/agents/local-providers/service";
 import { isLocalClaudeCodeOauthProviderPlugin, mergeAnthropicBetaValues } from "@ccr/core/providers/oauth-plugin";
@@ -51,15 +51,19 @@ type FetchJsonResult = {
 
 type ModelProbeResult = {
   baseUrl?: string;
+  modelApiProtocols?: Record<string, GatewayProviderCapabilityProtocol[]>;
   modelDisplayNames?: Record<string, string>;
   models: string[];
+  nonTextModels?: string[];
   source?: ModelSource;
 };
 
 type ModelFetchResult = {
   baseUrl?: string;
+  modelApiProtocols?: Record<string, GatewayProviderCapabilityProtocol[]>;
   modelDisplayNames?: Record<string, string>;
   models: string[];
+  nonTextModels?: string[];
 };
 
 type ProtocolEndpoint = {
@@ -355,7 +359,12 @@ async function resolveGatewayProviderProbe(request: GatewayProviderProbeRequest)
     ? { models: [] }
     : await probeModels(parsed, request.apiKey, protocols, request.providerPlugins ?? []);
   const openCodeProtocolModelMap = modelProbe.models.length > 0
-    ? opencodeCatalogProtocolModelMap(request.baseUrl, protocols)
+    ? openCodeLiveProtocolModelMap(
+        opencodeCatalogProtocolModelMap(request.baseUrl, protocols),
+        opencodeCatalogProtocolModels(request.baseUrl, openCodeCatalogAllProtocols) ?? [],
+        modelProbe,
+        protocols
+      )
     : undefined;
   const openCodeProtocolModels = openCodeProtocolModelMap
     ? uniqueStrings(Object.values(openCodeProtocolModelMap).flatMap((models) => models ?? []))
@@ -391,6 +400,77 @@ async function resolveGatewayProviderProbe(request: GatewayProviderProbeRequest)
     ...(resolvedOpenCodeProtocolModelMap ? { protocolModels: resolvedOpenCodeProtocolModelMap } : {}),
     protocols: protocolResults
   };
+}
+
+/**
+ * Reconciles the local OpenCode catalog with the live model list of an
+ * official OpenCode endpoint. The local catalog (OpenCode CLI's models.json)
+ * is only as fresh as the last time OpenCode refreshed it, so models released
+ * since then (for example new Go models) would otherwise be dropped from
+ * discovery even though the live list, which already reflects the key's
+ * workspace, offers them. Live per-model API metadata wins over the catalog;
+ * a live model that neither source places is offered on every requested
+ * protocol, since OpenCode translates text models across its APIs. Decision,
+ * embedding and other non-text models are never offered as chat models.
+ */
+const openCodeCatalogAllProtocols: GatewayProviderCapabilityProtocol[] = [
+  "openai_responses",
+  "anthropic_messages",
+  "openai_chat_completions",
+  "gemini_generate_content"
+];
+
+function openCodeLiveProtocolModelMap(
+  catalogProtocolModels: Partial<Record<GatewayProviderCapabilityProtocol, string[]>> | undefined,
+  catalogKnownModels: readonly string[],
+  modelProbe: ModelProbeResult,
+  protocols: readonly GatewayProviderCapabilityProtocol[]
+): Partial<Record<GatewayProviderCapabilityProtocol, string[]>> | undefined {
+  if (!catalogProtocolModels) {
+    return undefined;
+  }
+  const nonText = new Set(modelProbe.nonTextModels ?? []);
+  const liveApis = modelProbe.modelApiProtocols ?? {};
+  const catalogHasModels = Object.values(catalogProtocolModels).some((models) => (models ?? []).length > 0);
+  if (!catalogHasModels && Object.keys(liveApis).length === 0 && nonText.size === 0) {
+    // Nothing to reconcile against: keep every live model unfiltered.
+    return catalogProtocolModels;
+  }
+  const catalogKnown = new Set(catalogKnownModels);
+  const catalogProtocols = Object.keys(catalogProtocolModels) as GatewayProviderCapabilityProtocol[];
+  const protocolModels: Partial<Record<GatewayProviderCapabilityProtocol, string[]>> = Object.fromEntries(
+    catalogProtocols.map((protocol) => [protocol, [] as string[]])
+  );
+  const add = (protocol: GatewayProviderCapabilityProtocol, model: string) => {
+    protocolModels[protocol] = uniqueStrings([...(protocolModels[protocol] ?? []), model]);
+  };
+  for (const model of modelProbe.models) {
+    if (nonText.has(model)) {
+      continue;
+    }
+    const liveProtocols = liveApis[model] ?? [];
+    if (liveProtocols.length > 0) {
+      for (const protocol of liveProtocols) {
+        if (protocols.includes(protocol)) {
+          add(protocol, model);
+        }
+      }
+      continue;
+    }
+    if (catalogKnown.has(model)) {
+      // The local catalog places this model; keep it only on those protocols.
+      for (const protocol of catalogProtocols) {
+        if (catalogProtocolModels[protocol]?.includes(model)) {
+          add(protocol, model);
+        }
+      }
+      continue;
+    }
+    for (const protocol of catalogProtocols) {
+      add(protocol, model);
+    }
+  }
+  return protocolModels;
 }
 
 function intersectProtocolModels(
@@ -588,8 +668,10 @@ async function probeModels(
     if (result.models.length > 0) {
       return {
         baseUrl: result.baseUrl,
+        ...(result.modelApiProtocols ? { modelApiProtocols: result.modelApiProtocols } : {}),
         modelDisplayNames: result.modelDisplayNames,
         models: result.models,
+        ...(result.nonTextModels ? { nonTextModels: result.nonTextModels } : {}),
         source
       };
     }
@@ -1597,7 +1679,10 @@ function headersForProtocol(protocol: GatewayProviderCapabilityProtocol, apiKey:
   return openAiHeaders(apiKey);
 }
 
-function parseModelList(payload: unknown, source: ModelSource): Pick<ModelFetchResult, "modelDisplayNames" | "models"> {
+function parseModelList(
+  payload: unknown,
+  source: ModelSource
+): Pick<ModelFetchResult, "modelApiProtocols" | "modelDisplayNames" | "models" | "nonTextModels"> {
   if (!isRecord(payload)) {
     return {
       models: []
@@ -1607,6 +1692,8 @@ function parseModelList(payload: unknown, source: ModelSource): Pick<ModelFetchR
   const items = Array.isArray(payload.data) ? payload.data : Array.isArray(payload.models) ? payload.models : [];
   const models: string[] = [];
   const modelDisplayNames: Record<string, string> = {};
+  const modelApiProtocols: Record<string, GatewayProviderCapabilityProtocol[]> = {};
+  const nonTextModels: string[] = [];
 
   for (const item of items) {
     const model = readModelId(item, source);
@@ -1619,6 +1706,21 @@ function parseModelList(payload: unknown, source: ModelSource): Pick<ModelFetchR
     if (displayName && displayName !== model) {
       modelDisplayNames[model] = displayName;
     }
+
+    // OpenCode (Console/Go) model lists carry models.dev metadata: the API
+    // families each model is served on (`api`) and its `type`. Keep them so
+    // discovery can follow the live list instead of a possibly stale local
+    // OpenCode cache.
+    if (isRecord(item)) {
+      const apiProtocols = modelListApiProtocols(item.api);
+      if (apiProtocols.length > 0) {
+        modelApiProtocols[model] = apiProtocols;
+      }
+      const type = readString(item.type)?.toLowerCase();
+      if (type && nonTextModelListTypes.has(type)) {
+        nonTextModels.push(model);
+      }
+    }
   }
 
   const uniqueModels = uniqueStrings(models);
@@ -1629,9 +1731,35 @@ function parseModelList(payload: unknown, source: ModelSource): Pick<ModelFetchR
   );
 
   return {
+    ...(Object.keys(modelApiProtocols).length > 0 ? { modelApiProtocols } : {}),
     modelDisplayNames: Object.keys(uniqueDisplayNames).length > 0 ? uniqueDisplayNames : undefined,
-    models: uniqueModels
+    models: uniqueModels,
+    ...(nonTextModels.length > 0 ? { nonTextModels: uniqueStrings(nonTextModels) } : {})
   };
+}
+
+const nonTextModelListTypes = new Set(["decision", "embedding", "embeddings", "image", "speech", "transcription", "video"]);
+
+const modelListApiProtocolMap: Record<string, GatewayProviderCapabilityProtocol> = {
+  "chat-completions": "openai_chat_completions",
+  "generate-content": "gemini_generate_content",
+  interactions: "gemini_interactions",
+  messages: "anthropic_messages",
+  responses: "openai_responses"
+};
+
+function modelListApiProtocols(value: unknown): GatewayProviderCapabilityProtocol[] {
+  if (!isRecord(value)) {
+    return [];
+  }
+  const protocols: GatewayProviderCapabilityProtocol[] = [];
+  for (const key of Object.keys(value)) {
+    const protocol = modelListApiProtocolMap[key.trim().toLowerCase()];
+    if (protocol && !protocols.includes(protocol)) {
+      protocols.push(protocol);
+    }
+  }
+  return protocols;
 }
 
 function readModelId(value: unknown, source: ModelSource): string | undefined {
