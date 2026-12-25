@@ -105,6 +105,31 @@ export function applyStopSequenceEmulation(input: UnsupportedStopResponseInput):
 }
 
 /**
+ * Cuts a non-streaming payload of the given protocol at the first stop
+ * sequence, as the provider would have done had it accepted them.
+ */
+export function truncatePayloadAtStopSequences(
+  protocol: string | undefined,
+  payload: unknown,
+  stops: readonly string[]
+): unknown {
+  const target = payloadFormat(protocol);
+  if (!target || !isRecord(payload) || stops.length === 0) {
+    return payload;
+  }
+  const list = [...stops];
+  if (target === "anthropic") {
+    return truncateAnthropicPayload(payload, list);
+  }
+  if (target === "gemini") {
+    return truncateGeminiPayload(payload, list);
+  }
+  return target === "responses"
+    ? truncateResponsesPayload(payload, list)
+    : truncateChatPayload(payload, list);
+}
+
+/**
  * The Responses API never takes stop sequences. Every other protocol is
  * judged by the model: OpenAI reasoning models reject them on Chat
  * Completions, and Anthropic- or Gemini-compatible gateways that serve those

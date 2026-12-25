@@ -19,6 +19,16 @@ import { resolveGatewayPublicModelId } from "@ccr/core/gateway/features/model-di
 import { ccrRoutedModelHeader } from "@ccr/core/gateway/core-runtime/router-plugin-contract";
 import { activeProviderCredentials, findProviderByPublicOrInternalName, findProviderCredentialBySlug, normalizedProviderCapabilities, parseProviderCredentialInternalName, providerCapabilityForClientProtocol, providerCapabilityInternalName, providerCapabilityNameMatches, providerCredentialInternalName, providerCredentialPriority, providerCredentialRuntimeId, providerCredentialSlug, providerProtocolForClientProtocol, sanitizeHeaderValue } from "@ccr/core/providers/runtime-topology";
 import { delay } from "@ccr/core/gateway/internal/clock";
+import {
+  emulateStopSequences,
+  isKnownStopRejectingTarget,
+  isStopSequenceRejection,
+  isStreamingRequest,
+  readErrorText,
+  rememberStopRejectingTarget,
+  stopRejectionKey,
+  withoutStopSequences
+} from "@ccr/core/gateway/upstream/stop-sequence-retry";
 import { retryDelayAfterNetworkError, retryDelayAfterStatus, shouldFallbackAfterStatus } from "@ccr/core/gateway/upstream/retry-policy";
 import { claudeCodeOauthBetaHeader, claudeCodeOauthRequiredBeta, UpstreamRequestError } from "@ccr/core/gateway/internal/shared";
 import type { ApiKeyLimitUsage, ProviderCredentialRoutingTarget, UpstreamAttempt, UpstreamFailedAttempt, UpstreamFetchResult } from "@ccr/core/gateway/internal/shared";
@@ -493,12 +503,49 @@ export async function fetchUpstreamWithFallback(input: {
     releaseJsonObject(input.body);
 
     try {
-      const response = await fetchWithSystemProxy(attemptUrl, {
-        body: shouldSendBody(input.method) ? attempt.body?.toString("utf8") : undefined,
+      const sendsBody = shouldSendBody(input.method);
+      const stopKey = stopRejectionKey([attemptProvider, attempt.model, input.path]);
+      const stopless = sendsBody ? withoutStopSequences(attempt.body) : undefined;
+      let emulatedStops: string[] | undefined;
+      if (stopless && isKnownStopRejectingTarget(stopKey)) {
+        attempt.body = stopless.body;
+        emulatedStops = stopless.stops;
+      }
+      let response = await fetchWithSystemProxy(attemptUrl, {
+        body: sendsBody ? attempt.body?.toString("utf8") : undefined,
         headers: upstreamHeaders,
         method: input.method,
         signal: input.signal
       });
+      if (stopless && !emulatedStops && !response.ok &&
+        isStopSequenceRejection(response.status, await readErrorText(response))) {
+        // The upstream does not take stop sequences (e.g. a /messages
+        // endpoint that serves the model on the Responses API). Send the
+        // same attempt again without them and remember the target.
+        void cancelResponseBody(response);
+        rememberStopRejectingTarget(stopKey);
+        attempt.body = stopless.body;
+        emulatedStops = stopless.stops;
+        input.trace?.capture({
+          attempt: attemptNumber,
+          changes: [{ operation: "remove" as const, path: "/body/stop_sequences", scope: "body" as const }],
+          durationMs: Date.now() - attemptStartedAt,
+          kind: "mutation",
+          name: "upstream.stop-sequences.retry",
+          phase: "attempt",
+          startedAtMs: attemptStartedAt,
+          target: attempt.model ? { model: attempt.model } : undefined
+        });
+        response = await fetchWithSystemProxy(attemptUrl, {
+          body: attempt.body.toString("utf8"),
+          headers: upstreamHeaders,
+          method: input.method,
+          signal: input.signal
+        });
+      }
+      if (emulatedStops && emulatedStops.length > 0 && response.ok && !isStreamingRequest(input.path, attempt.body)) {
+        response = await emulateStopSequences(response, input.path, emulatedStops);
+      }
 
       if (hasNextAttempt && shouldFallbackAfterStatus(response.status, fallbackMode)) {
         const delayMs = retryDelayAfterStatus(response.headers, failedAttempts.length);
