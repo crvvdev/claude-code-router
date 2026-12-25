@@ -52,7 +52,7 @@ export function applyUnsupportedStopRemoval(input: UnsupportedStopRequestInput):
     return upstreamRequest;
   }
   const model = requestModel(upstreamRequest);
-  if (!stopUnsupported(input.targetProviderConfig?.type, model) || !hasStopFields(body)) {
+  if (!stopUnsupported(input.targetProviderConfig?.type, model, upstreamRequest.url) || !hasStopFields(body)) {
     return upstreamRequest;
   }
   const { stop: _stop, stop_sequences: _stopSequences, stopSequences: _camel, ...rest } = body;
@@ -82,7 +82,7 @@ export function applyStopSequenceEmulation(input: UnsupportedStopResponseInput):
   }
   const requestBody = input.upstreamRequest?.body;
   const target = payloadFormat(input.targetProviderConfig?.type);
-  if (!target || !input.upstreamRequest || !stopUnsupported(input.targetProviderConfig?.type, requestModel(input.upstreamRequest))) {
+  if (!target || !input.upstreamRequest || !stopUnsupported(input.targetProviderConfig?.type, requestModel(input.upstreamRequest), input.upstreamRequest.url)) {
     return payload;
   }
   if (isRecord(requestBody) && hasStopFields(requestBody)) {
@@ -134,9 +134,33 @@ export function truncatePayloadAtStopSequences(
  * judged by the model: OpenAI reasoning models reject them on Chat
  * Completions, and Anthropic- or Gemini-compatible gateways that serve those
  * models by translating to Responses reject them too.
+ *
+ * OpenCode (Zen/Console and Go) translates every text model to its native
+ * API, and many of its models are served natively on Responses whatever their
+ * name (Grok, Muse Ember, SubQ Savant, ...). Those reject stop sequences on
+ * every endpoint with "stop: Responses does not support stop sequences", and
+ * the model list changes too often to keep a name list, so stop sequences are
+ * dropped (and emulated on non-streaming responses) for every request to an
+ * official OpenCode endpoint.
  */
-function stopUnsupported(providerType: string | undefined, model: unknown): boolean {
-  return providerType?.trim().toLowerCase() === "openai_responses" || isReasoningModel(model);
+function stopUnsupported(providerType: string | undefined, model: unknown, url?: string): boolean {
+  return providerType?.trim().toLowerCase() === "openai_responses" ||
+    isReasoningModel(model) ||
+    isOfficialOpenCodeInferenceUrl(url);
+}
+
+function isOfficialOpenCodeInferenceUrl(value: string | undefined): boolean {
+  if (!value) {
+    return false;
+  }
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" &&
+      url.hostname === "opencode.ai" &&
+      /^\/(?:zen|inference)(?:\/|$)/.test(url.pathname);
+  } catch {
+    return false;
+  }
 }
 
 function payloadFormat(providerType: string | undefined): StopTarget | undefined {
