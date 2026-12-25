@@ -62,6 +62,37 @@ test("Anthropic-protocol targets drop stop_sequences only for GPT-5 / o-series m
   assert.equal(applyUnsupportedStopRemoval(claude), claude.upstreamRequest);
 });
 
+test("official OpenCode endpoints drop stop sequences for any model", () => {
+  for (const [type, url] of [
+    ["anthropic_messages", "https://opencode.ai/zen/go/v1/messages"],
+    ["openai_chat_completions", "https://opencode.ai/zen/go/v1/chat/completions"],
+    ["anthropic_messages", "https://opencode.ai/inference/go/anthropic/v1/messages"],
+    ["anthropic_messages", "https://opencode.ai/zen/v1/messages"]
+  ]) {
+    const input = requestInput(type, { model: "muse-ember-1.1", stop_sequences: ["</block>"], stop: ["</block>"] });
+    input.upstreamRequest.url = url;
+    const result = applyUnsupportedStopRemoval(input);
+    assert.equal("stop_sequences" in result.body, false, url);
+    assert.equal("stop" in result.body, false, url);
+  }
+
+  const other = requestInput("anthropic_messages", { model: "muse-ember-1.1", stop_sequences: ["</block>"] });
+  other.upstreamRequest.url = "https://opencode.ai.example.com/zen/go/v1/messages";
+  assert.equal(applyUnsupportedStopRemoval(other), other.upstreamRequest);
+
+  const upstreamRequest = requestInput("anthropic_messages", { model: "muse-ember-1.1", messages: [] }).upstreamRequest;
+  upstreamRequest.url = "https://opencode.ai/zen/go/v1/messages";
+  const emulated = applyStopSequenceEmulation({
+    request: { body: { stop_sequences: ["</block>"] } },
+    streaming: false,
+    targetProviderConfig: { type: "anthropic_messages" },
+    upstreamPayload: { type: "message", role: "assistant", content: [{ type: "text", text: "<block>no</block> more" }], stop_reason: "end_turn" },
+    upstreamRequest
+  });
+  assert.deepEqual(emulated.content, [{ type: "text", text: "<block>no" }]);
+  assert.equal(emulated.stop_reason, "stop_sequence");
+});
+
 test("non-streaming Anthropic output is cut at the stop sequence from the client body", () => {
   const payload = {
     type: "message",
